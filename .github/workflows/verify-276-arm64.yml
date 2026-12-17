@@ -1,0 +1,50 @@
+name: Verify HDR regression cases on Windows ARM64
+on:
+  push:
+    branches: ['codex/verify-276-arm64']
+permissions:
+  contents: read
+jobs:
+  hdr:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 19d3efc2869540a5415257b593e7ec203ebf97c9
+          persist-credentials: false
+      - name: Build and run the three HDR tests against the PR's capture backend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '19d3efc2869540a5415257b593e7ec203ebf97c9') { throw 'Unexpected test revision' }
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'Arm64') { throw 'ARM64 OS required' }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          curl.exe --retry 3 --fail --location https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.17.0 -o gtest.tar.gz
+          if ((Get-FileHash gtest.tar.gz).Hash -ne '65FAB701D9829D38CB77C14ACDC431D2108BFDBF8979E40EB8AE567EDF10B27C') { throw 'gtest SHA mismatch' }
+          tar.exe -xzf gtest.tar.gz
+          $suite = Get-Content tests/unit/test_capture.inc -Raw
+          $start = $suite.IndexOf('TEST(CaptureBackendTest, HdrDesktopRestoresFeishu')
+          $end = $suite.IndexOf('TEST(CaptureBackendTest, Direct3DAndGdiSmoke)')
+          if ($start -lt 0 -or $end -le $start) { throw 'Cannot locate test group' }
+          @('#include <gtest/gtest.h>', '#include <array>', '#include "capture/CaptureBackend.h"', $suite.Substring($start, $end-$start)) | Set-Content hdr_cases.cpp -Encoding utf8NoBOM
+          # Standalone unit-test executable: no host logger, full unmodified CaptureBackend.cpp.
+          New-Item -ItemType Directory -Path isolated/core/logger -Force | Out-Null
+          @('#pragma once', '#define LOG_WARN(...) ((void)0)', '#define LOG_INFO(...) ((void)0)') | Set-Content isolated/core/logger/Logger.h
+          @(
+            '@echo off'
+            "call `"$vs\Common7\Tools\VsDevCmd.bat`" -arch=arm64 -host_arch=arm64"
+            'if errorlevel 1 exit /b 1'
+            'cl /nologo /EHsc /O2 /MD /MP3 /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE /Iisolated /Isrc /Igoogletest-1.17.0/googletest/include /Igoogletest-1.17.0/googletest hdr_cases.cpp src/capture/CaptureBackend.cpp googletest-1.17.0/googletest/src/gtest-all.cc googletest-1.17.0/googletest/src/gtest_main.cc user32.lib gdi32.lib d3d11.lib dxgi.lib dxguid.lib ole32.lib advapi32.lib dwmapi.lib /Fe:hdr_arm64.exe /link /machine:arm64'
+            'if errorlevel 1 exit /b 1'
+          ) | Set-Content run.cmd -Encoding ascii
+          .\run.cmd
+          if ($LASTEXITCODE) { throw 'ARM64 build failed' }
+          $pe = [IO.File]::ReadAllBytes((Resolve-Path hdr_arm64.exe))
+          $machine = [BitConverter]::ToUInt16($pe, [BitConverter]::ToInt32($pe,60)+4)
+          if ($machine -ne 0xAA64) { throw 'Not ARM64' }
+          Write-Host 'Verified Windows ARM64 PE (0xAA64)'
+          .\hdr_arm64.exe --gtest_output=xml:hdr-results.xml
+          if ($LASTEXITCODE -or ([xml](Get-Content hdr-results.xml -Raw)).testsuites.tests -ne '3') { throw 'Tests failed or skipped' }
+
