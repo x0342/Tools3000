@@ -1,0 +1,138 @@
+name: Verify capture suite on Windows x64
+on:
+  push:
+    branches: ['codex/verify-276-x64']
+permissions:
+  contents: read
+jobs:
+  capture:
+    if: github.repository == 'x0342/Tools3000'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 19d3efc2869540a5415257b593e7ec203ebf97c9
+          persist-credentials: false
+
+      - name: Verify pinned source and dependency digests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '19d3efc2869540a5415257b593e7ec203ebf97c9') { throw 'Unexpected checkout' }
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') { throw 'Expected x64 Windows' }
+          New-Item -ItemType Directory -Force -Path deps,portable,bin/Release,bin/plugins/Release | Out-Null
+          function Get-VerifiedDownload($url, $file, $expected) {
+            curl.exe --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 300 $url -o $file
+            if ($LASTEXITCODE -ne 0) { throw "Download failed for $file" }
+            $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ($digest -ne $expected) { throw "Digest mismatch for $file ($digest)" }
+            Write-Host "Verified $file $digest"
+          }
+          Get-VerifiedDownload 'https://github.com/yuan278501381/Tools3000/releases/download/v1.6.45/Tools3000-v1.6.45-win-x64-portable.zip' 'portable.zip' '0fa75d60ec53c3180c9f6916cc0468cb4f609ae725f770b3d7dcf8d33a81fe54'
+          tar.exe -xf portable.zip -C portable
+          if ($LASTEXITCODE) { throw 'Cannot unpack portable runtime' }
+          $core = @(Get-ChildItem -LiteralPath portable -Recurse -File -Filter Tools3000Core.dll)
+          if ($core.Count -ne 1) { throw 'Cannot locate portable runtime' }
+          $runtime = $core[0].DirectoryName
+          # Only runtime dependencies and the capture manifest. Never use a prebuilt capture plugin or test binary.
+          Get-ChildItem -LiteralPath $runtime -File -Filter '*.dll' | Where-Object { $_.Name -notmatch '^(Plugin_|Tools3000_)' } | Copy-Item -Destination bin/Release/
+          Copy-Item -LiteralPath "$runtime/plugins/Plugin_Capture.plugin.json" -Destination bin/plugins/Release/
+          $packages = @(
+            'fmtlib/fmt 12.2.0 8B852BB5AA6E7D8564F9E81394055395DD1D1936D38DFD3A17792A02BEBD7AF0'
+            'gabime/spdlog v1.17.0 D8862955C6D74E5846B3F580B1605D2428B11D97A410D86E2FB13E857CD3A744'
+            'nlohmann/json v3.12.0 4B92EB0C06D10683F7447CE9406CB97CD4B453BE18D7279320F7B2F025C10187'
+            'opencv/opencv 4.12.0 44C106D5BB47EFEC04E531FD93008B3FCD1D27138985C5BAF4EAFAC0E1EC9E9D'
+            'FFmpeg/FFmpeg n8.1.2 9FD092511605BBEBAFE095EA6D38D9E40F34D12F7386E1258372DF8BE0576EB7'
+            'webmproject/libwebp v1.6.0 93A852C2B3EFAFEE3723EFD4636DE855B46F9FE1EFDDD607E1F42F60FC8F2136'
+            'zxing-cpp/zxing-cpp v2.3.0 64E4139103FDBC57752698EE15B5F0B0F7AF9A0331ECBDC492047E0772C417BA'
+            'google/googletest v1.17.0 65FAB701D9829D38CB77C14ACDC431D2108BFDBF8979E40EB8AE567EDF10B27C'
+            'madler/zlib v1.3.2 B99A0B86C0BA9360EC7E78C4F1E43B1CBDF1E6936C8FA0F6835C0CD694A495A1'
+          )
+          foreach ($item in $packages) {
+            $repo, $tag, $hash = $item.Split(' ')
+            $file = 'deps/' + $repo.Split('/')[1] + '.tgz'
+            Get-VerifiedDownload "https://codeload.github.com/$repo/tar.gz/refs/tags/$tag" $file $hash
+            tar.exe -xzf $file -C deps
+            if ($LASTEXITCODE) { throw "Cannot unpack $repo" }
+          }
+
+      - name: Build the PR capture plugin and full GoogleTest suite
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Expected MSVC x64' }
+          cmake.exe -G Ninja -S deps/zxing-cpp-2.3.0/core -B zxbuild -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DZXING_WRITERS=OFF -DCMAKE_INSTALL_PREFIX=zxout
+          if ($LASTEXITCODE) { throw 'ZXing configure failed' }
+          cmake.exe --build zxbuild --target install -j 4
+          if ($LASTEXITCODE) { throw 'ZXing build failed' }
+          New-Item -ItemType Directory -Force -Path obj,suiteobj,lib,include/opencv2,include/libavutil | Out-Null
+          '#define AV_HAVE_BIGENDIAN 0','#define AV_HAVE_FAST_UNALIGNED 1' | Set-Content include/libavutil/avconfig.h -Encoding ascii
+          '#define CV_SSE 1' | Set-Content include/opencv2/cvconfig.h -Encoding ascii
+          $modules = 'core','imgproc','imgcodecs','photo','dnn','objdetect','calib3d','features2d','flann'
+          $modules | ForEach-Object { '#define HAVE_OPENCV_' + $_.ToUpperInvariant() } | Set-Content include/opencv2/opencv_modules.hpp -Encoding ascii
+          $dlls = 'Tools3000Core','fmt','spdlog','opencv_core4','opencv_imgproc4','opencv_imgcodecs4','opencv_photo4','opencv_objdetect4','opencv_dnn4','avcodec-62','avformat-62','avutil-60','swscale-9','swresample-6','libwebp','libwebpmux','z'
+          foreach ($dll in $dlls) {
+            $exports = dumpbin.exe /nologo /exports "bin/Release/$dll.dll"
+            if ($LASTEXITCODE) { throw "Cannot inspect $dll" }
+            $entries = @($exports | ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(\S+)') { $Matches[1] } })
+            if (!$entries.Count) { throw "Missing exports in $dll" }
+            @("LIBRARY $dll.dll", 'EXPORTS') + $entries | Set-Content "lib/$dll.def" -Encoding ascii
+            lib.exe /nologo /machine:x64 "/def:lib/$dll.def" "/out:lib/$dll.lib"
+            if ($LASTEXITCODE) { throw "Import library failed for $dll" }
+          }
+          $flags = '/nologo /MD /O2 /EHsc /std:c++20 /utf-8 /permissive- /Zc:__cplusplus /Gy /Gw /guard:cf /bigobj /DNDEBUG /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DSPDLOG_FMT_EXTERNAL /DSPDLOG_COMPILED_LIB /DSPDLOG_SHARED_LIB /DFMT_SHARED /Iinclude /Izxout/include /Ideps/json-3.12.0/single_include /Ideps/spdlog-1.17.0/include /Ideps/fmt-12.2.0/include /Ideps/FFmpeg-n8.1.2 /Ideps/libwebp-1.6.0/src /Ideps/opencv-4.12.0/include /external:anglebrackets /external:W0 /Isrc'
+          foreach ($m in $modules) { $flags += " /Ideps/opencv-4.12.0/modules/$m/include" }
+          "$flags /DPLUGIN_EXPORTS" | Set-Content plugin-cpp.rsp -Encoding ascii
+          "$flags /Ideps/googletest-1.17.0/googletest/include /Ideps/googletest-1.17.0/googlemock/include /Ideps/googletest-1.17.0/googletest /Ideps/googletest-1.17.0/googlemock /Ideps/zlib-1.3.2 /Itests/unit" | Set-Content suite.rsp -Encoding ascii
+          $c = Get-Content CMakeLists.txt -Raw
+          function Get-GroupSources($name) {
+            [regex]::Match($c,"set\($($name)_SOURCES(?s)(.*?)\)").Groups[1].Value -split '\s+' | Where-Object { $_ -match '\.cpp$' }
+          }
+          $shared = @(Get-GroupSources CAPTURE_OBJECT) + @(Get-GroupSources OCR_OBJECT)
+          $plugin = $shared + @(Get-GroupSources CAPTURE_OTHER)
+          if ($shared.Count -ne 68 -or $plugin.Count -ne 89) { throw 'Unexpected source groups' }
+          $plugin | Set-Content plugin-sources.rsp -Encoding ascii
+          $shared | ForEach-Object { 'obj\' + [IO.Path]::GetFileNameWithoutExtension($_) + '.obj' } | Set-Content suite-objects.rsp -Encoding ascii
+          cl.exe '@plugin-cpp.rsp' /MP3 /c /Foobj\ '@plugin-sources.rsp'
+          if ($LASTEXITCODE) { throw 'Plugin compile failed' }
+          $libs = 'lib\*.lib zxout\lib\ZXing.lib d2d1.lib dwrite.lib d3d11.lib dxgi.lib dxguid.lib dwmapi.lib mfplat.lib mfreadwrite.lib mfuuid.lib shlwapi.lib shell32.lib user32.lib gdi32.lib ole32.lib oleaut32.lib advapi32.lib comctl32.lib windowscodecs.lib winhttp.lib windowsapp.lib Shcore.lib imm32.lib ws2_32.lib winmm.lib delayimp.lib gdiplus.lib comdlg32.lib'
+          $delay = 'avcodec-62','avformat-62','avutil-60','swscale-9','swresample-6','libwebp','libwebpmux','mfplat','mfreadwrite','opencv_imgproc4','opencv_imgcodecs4','opencv_photo4','opencv_dnn4','opencv_objdetect4'
+          $ld = '/NOLOGO /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /OPT:REF /OPT:ICF'
+          @("$ld /DLL /OUT:bin\plugins\Release\Plugin_Capture.dll obj\*.obj $libs") + @($delay | ForEach-Object { "/DELAYLOAD:$_.dll" }) | Set-Content plugin-link.rsp -Encoding ascii
+          link.exe '@plugin-link.rsp'
+          if ($LASTEXITCODE) { throw 'Plugin link failed' }
+          cl.exe '@suite.rsp' /MP2 /c /Fosuiteobj\ deps\googletest-1.17.0\googletest\src\gtest-all.cc deps\googletest-1.17.0\googlemock\src\gmock-all.cc tests\unit\test_harness_main.cpp tests\unit\test_capture_suite.cpp
+          if ($LASTEXITCODE) { throw 'Suite compile failed' }
+          "$ld /OUT:bin\Release\Tools3000Tests_Capture.exe suiteobj\*.obj $libs userenv.lib ntdll.lib bcrypt.lib synchronization.lib msimg32.lib dcomp.lib wbemuuid.lib dbghelp.lib version.lib propsys.lib uiautomationcore.lib" | Set-Content suite-link.rsp -Encoding ascii
+          link.exe '@suite-link.rsp' '@suite-objects.rsp'
+          if ($LASTEXITCODE) { throw 'Suite link failed' }
+          Copy-Item -LiteralPath resources -Destination bin/Release/ -Recurse -Force
+
+      - name: Run all capture tests including clipboard and plugin integration on the hosted runner
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:TOOLS3000_TEST_MODE = '1'
+          $env:TOOLS3000_DATA_ROOT = (New-Item -ItemType Directory -Path suite-data -Force).FullName
+          $env:TOOLS3000_ALLOW_INJECTED_MOUSE = '1'
+          $env:TOOLS3000_TEST_STALL_DUMP_SEC = '45'
+          $env:GTEST_FILTER = '*'
+          .\bin\Release\Tools3000Tests_Capture.exe --gtest_output=xml:result.xml
+          $rc = $LASTEXITCODE
+          if (!(Test-Path -LiteralPath result.xml)) { throw "Runner exited with $rc before writing XML" }
+          $root = ([xml](Get-Content -LiteralPath result.xml -Raw)).testsuites
+          $cases = @($root.testsuite | ForEach-Object { $_.testcase })
+          $skipped = @($cases | Where-Object { $_.result -eq 'skipped' })
+          $hdr = @($cases | Where-Object { $_.classname -eq 'CaptureBackendTest' -and $_.name -like 'Hdr*' -and $_.result -eq 'completed' })
+          $clipboard = @($cases | Where-Object { $_.classname -eq 'ClipboardUtilsTest' -and $_.result -eq 'completed' })
+          Write-Host "Tests $($root.tests), failures $($root.failures), errors $($root.errors), skipped $($skipped.Count), disabled $($root.disabled)"
+          Write-Host "HDR cases executed: $($hdr.Count), clipboard utility cases executed: $($clipboard.Count)"
+          if ($rc -ne 0 -or [int]$root.failures -ne 0 -or [int]$root.errors -ne 0) { throw "Suite failed with exit $rc" }
+          if ($hdr.Count -ne 3 -or $clipboard.Count -lt 6 -or $cases.Count -lt 350) { throw 'Incomplete test set' }
+
