@@ -114,25 +114,57 @@ jobs:
           if ($LASTEXITCODE) { throw 'Suite link failed' }
           Copy-Item -LiteralPath resources -Destination bin/Release/ -Recurse -Force
 
-      - name: Run all capture tests including clipboard and plugin integration on the hosted runner
-        timeout-minutes: 20
+      - name: Execute all capture cases in isolated groups with individual time limits
+        timeout-minutes: 17
         run: |
           $ErrorActionPreference = 'Stop'
           $env:TOOLS3000_TEST_MODE = '1'
-          $env:TOOLS3000_DATA_ROOT = (New-Item -ItemType Directory -Path suite-data -Force).FullName
           $env:TOOLS3000_ALLOW_INJECTED_MOUSE = '1'
           $env:TOOLS3000_TEST_STALL_DUMP_SEC = '45'
-          $env:GTEST_FILTER = '*'
-          .\bin\Release\Tools3000Tests_Capture.exe --gtest_output=xml:result.xml
-          $rc = $LASTEXITCODE
-          if (!(Test-Path -LiteralPath result.xml)) { throw "Runner exited with $rc before writing XML" }
-          $root = ([xml](Get-Content -LiteralPath result.xml -Raw)).testsuites
-          $cases = @($root.testsuite | ForEach-Object { $_.testcase })
+          $exe = Resolve-Path 'bin/Release/Tools3000Tests_Capture.exe'
+          $env:TOOLS3000_DATA_ROOT = (New-Item -ItemType Directory -Path suite-data -Force).FullName
+          $inventory = @(& $exe --gtest_list_tests | ForEach-Object {
+            if ($_ -match '^(\w+)\.$') { $suite = $Matches[1] } elseif ($_ -match '^  (\w+)') { "$suite.$($Matches[1])" }
+          })
+          if ($inventory.Count -ne 367) { throw "Unexpected suite size: $($inventory.Count)" }
+          $isolated = 'CapturePluginIntegrationTest.*','MicroGlassNotePinTest.*','PinWindowLazyOcrTest.*','PinGroupManagementTest.*','WgcWindowCaptureTest.*','AudioCaptureTest.*','CaptureOptimizationAndNewFeaturesTest.*','PinImageContextMenuTest.*','ClipboardUtilsTest.*','PinPasteCoordinatorTest.*','CaptureClipboardFastDeliveryTest.*','ClipboardAndPinPastePerfTest.*'
+          $filters = $isolated + @('*-' + ($isolated -join ':'))
+          $number = 0
+          $cases = @()
+          $faults = @()
+          foreach ($filter in $filters) {
+            $number++
+            $env:TOOLS3000_DATA_ROOT = (New-Item -ItemType Directory -Path "data-$number" -Force).FullName
+            $xml = "tests-$number.xml"
+            Write-Host "Starting group $number, $filter"
+            $proc = Start-Process -FilePath $exe -ArgumentList "--gtest_filter=$filter","--gtest_output=xml:$xml" -PassThru -NoNewWindow
+            $limit = if ($filter.StartsWith('*-')) { 320000 } else { 55000 }
+            if (!$proc.WaitForExit($limit)) {
+              $proc.Kill($true)
+              $proc.WaitForExit()
+              $faults += "Timed out $filter"
+              continue
+            }
+            if ($proc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $xml)) {
+              $faults += "Exit $($proc.ExitCode) for $filter"
+            }
+            if (Test-Path -LiteralPath $xml) {
+              $root = ([xml](Get-Content -LiteralPath $xml -Raw)).testsuites
+              $cases += @($root.testsuite | ForEach-Object { $_.testcase })
+            }
+          }
+          $diff = Compare-Object $inventory @($cases | ForEach-Object { "$($_.classname).$($_.name)" })
+          $diff | Format-Table
+          $failed = @($cases | Where-Object { $_.failure -or $_.error })
+          $failed | ForEach-Object { Write-Host "Failed $($_.classname).$($_.name)" }
           $skipped = @($cases | Where-Object { $_.result -eq 'skipped' })
+          $skipped | ForEach-Object { Write-Host "Skipped $($_.classname).$($_.name)" }
           $hdr = @($cases | Where-Object { $_.classname -eq 'CaptureBackendTest' -and $_.name -like 'Hdr*' -and $_.result -eq 'completed' })
           $clipboard = @($cases | Where-Object { $_.classname -eq 'ClipboardUtilsTest' -and $_.result -eq 'completed' })
-          Write-Host "Tests $($root.tests), failures $($root.failures), errors $($root.errors), skipped $($skipped.Count), disabled $($root.disabled)"
+          Write-Host "Tests $($cases.Count), failures $($failed.Count), skipped $($skipped.Count)"
           Write-Host "HDR cases executed: $($hdr.Count), clipboard utility cases executed: $($clipboard.Count)"
-          if ($rc -ne 0 -or [int]$root.failures -ne 0 -or [int]$root.errors -ne 0) { throw "Suite failed with exit $rc" }
-          if ($hdr.Count -ne 3 -or $clipboard.Count -lt 6 -or $cases.Count -lt 350) { throw 'Incomplete test set' }
+          $faults | ForEach-Object { Write-Host $_ }
+          if ($diff -or $faults.Count -or $failed.Count -or $hdr.Count -ne 3 -or $clipboard.Count -ne 6 -or $skipped.Count -gt 5) { throw 'Failure or incomplete test coverage' }
+
+
 
